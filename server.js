@@ -17,21 +17,6 @@ const rounds = new Map();
 const duration = 300_000;
 
 function pairKey(a, b) { return [a, b].sort().join(':'); }
-function profileScore(a, b) {
-  let score = a.age && a.age === b.age ? 1 : 0;
-  const grams = value => {
-    const chars = [...value.replace(/\s/g, '')];
-    return new Set(chars.map((c, i) => chars.slice(i, i + 2).join('')).filter(Boolean));
-  };
-  for (const field of ['experiences', 'interests', 'thoughts']) {
-    const left = grams(a[field] || ''), right = grams(b[field] || '');
-    if (left.size && right.size) {
-      const common = [...left].filter(x => right.has(x)).length;
-      score += common / Math.max(left.size, right.size);
-    }
-  }
-  return score;
-}
 function cleanup(socketId, notify = true) {
   const s = sessions.get(socketId);
   if (!s) return;
@@ -52,52 +37,43 @@ function cleanup(socketId, notify = true) {
   }
 }
 function match() {
-  for (let i = 0; i < waiting.length; i++) {
-    const a = waiting[i];
-    if (!sessions.has(a) || sessions.get(a).status !== 'waiting') { waiting.splice(i--, 1); continue; }
-    let j = i + 1, bestJ = -1, bestScore = -Infinity;
-    while (j < waiting.length) {
-      const b = waiting[j];
-      if (!sessions.has(b) || sessions.get(b).status !== 'waiting') { waiting.splice(j, 1); continue; }
-      const auid = sessions.get(a).uid, buid = sessions.get(b).uid;
-      if (auid !== buid && !paired.has(pairKey(auid, buid))) {
-        const score = profileScore(sessions.get(a).profile, sessions.get(b).profile);
-        if (score > bestScore) { bestJ = j; bestScore = score; }
-      }
-      j++;
-    }
-    if (bestJ < 0) continue;
-    const b = waiting.splice(bestJ, 1)[0]; waiting.splice(i, 1);
-    const roomId = randomUUID();
-    const startAt = Date.now() + 1500;
-    const room = { players: [a, b], startAt, questionsUsed: new Set(), timer: null };
-    rounds.set(roomId, room);
-    paired.add(pairKey(sessions.get(a).uid, sessions.get(b).uid));
-    sessions.set(a, { status: 'matched', room: roomId, profile: sessions.get(a).profile });
-    sessions.set(b, { status: 'matched', room: roomId, profile: sessions.get(b).profile });
-    io.sockets.sockets.get(a)?.join(roomId); io.sockets.sockets.get(b)?.join(roomId);
-    io.to(a).emit('matched', { roomId, role: 0, startAt });
-    io.to(b).emit('matched', { roomId, role: 1, startAt });
-    room.timer = setTimeout(() => {
-      io.to(roomId).emit('ended', { reason: 'time' });
-      for (const id of room.players) { sessions.delete(id); io.sockets.sockets.get(id)?.leave(roomId); }
-      rounds.delete(roomId);
-    }, Math.max(0, startAt + duration - Date.now()));
-    return match();
+  for (let i = waiting.length - 1; i >= 0; i--) {
+    const s = sessions.get(waiting[i]);
+    if (!s || s.status !== 'waiting') waiting.splice(i, 1);
   }
+  const candidates = [];
+  for (let i = 0; i < waiting.length; i++) {
+    for (let j = i + 1; j < waiting.length; j++) {
+      const a = sessions.get(waiting[i]), b = sessions.get(waiting[j]);
+      if (a.uid !== b.uid && !paired.has(pairKey(a.uid, b.uid))) candidates.push([i, j]);
+    }
+  }
+  if (!candidates.length) return;
+  const [i, j] = candidates[Math.floor(Math.random() * candidates.length)];
+  const b = waiting.splice(j, 1)[0], a = waiting.splice(i, 1)[0];
+  const roomId = randomUUID();
+  const startAt = Date.now() + 1500;
+  const room = { players: [a, b], startAt, questionsUsed: new Set(), timer: null };
+  rounds.set(roomId, room);
+  paired.add(pairKey(sessions.get(a).uid, sessions.get(b).uid));
+  sessions.set(a, { ...sessions.get(a), status: 'matched', room: roomId });
+  sessions.set(b, { ...sessions.get(b), status: 'matched', room: roomId });
+  io.sockets.sockets.get(a)?.join(roomId); io.sockets.sockets.get(b)?.join(roomId);
+  io.to(a).emit('matched', { roomId, role: 0, startAt });
+  io.to(b).emit('matched', { roomId, role: 1, startAt });
+  room.timer = setTimeout(() => {
+    io.to(roomId).emit('ended', { reason: 'time' });
+    for (const id of room.players) { sessions.delete(id); io.sockets.sockets.get(id)?.leave(roomId); }
+    rounds.delete(roomId);
+  }, Math.max(0, startAt + duration - Date.now()));
+  match();
 }
 
 io.on('connection', socket => {
-  socket.on('join-queue', profile => {
+  socket.on('join-queue', ({ participantId } = {}) => {
     if (sessions.has(socket.id)) return;
-    const safe = {
-      age: String(profile?.age || '').slice(0, 20),
-      experiences: String(profile?.experiences || '').slice(0, 300),
-      interests: String(profile?.interests || '').slice(0, 200),
-      thoughts: String(profile?.thoughts || '').slice(0, 200)
-    };
-    const uid = typeof profile?.participantId === 'string' && /^[a-f0-9-]{20,50}$/i.test(profile.participantId) ? profile.participantId : randomUUID();
-    sessions.set(socket.id, { status: 'waiting', profile: safe, uid });
+    const uid = typeof participantId === 'string' && /^[a-f0-9-]{20,50}$/i.test(participantId) ? participantId : randomUUID();
+    sessions.set(socket.id, { status: 'waiting', uid });
     waiting.push(socket.id); socket.emit('queued'); match();
   });
   socket.on('signal', ({ roomId, data }) => {
